@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Sitemap: https://railfansday.github.io/artikelsemuakuliner/sitemapindex.xml
+Sitemap: https://railfansday.github.io/artikelsemuakuliner/sitemap.xml
+Sitemap: https://railfansday.github.io/artikelsemuakuliner/news-sitemap.xml
+Sitemap: https://railfansday.github.io/artikelsemuakuliner/image-sitemap.xml
+Sitemap: https://railfansday.github.io/artikelsemuakuliner/feed.xml
