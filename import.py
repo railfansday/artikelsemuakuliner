@@ -1,5 +1,6 @@
 import os
 import re
+import glob
 import html
 import hashlib
 import json
@@ -10,7 +11,6 @@ import threading
 import feedparser
 import requests
 import random
-import shutil
 from collections import Counter, defaultdict
 from urllib.parse import urljoin, urlparse, urlunparse
 from xml.sax.saxutils import escape as xml_escape
@@ -19,14 +19,17 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from email.utils import format_datetime
 
-# --- KONFIGURASI PATH & DOMAIN OTOMATIS ---
-DB_PATH = "database.sqlite"
+# --- KONFIGURASI MULTI-DATABASE & DOMAIN OTOMATIS ---
+DB_PREFIX = "database"
+MAX_DB_SIZE_MB = int(os.environ.get("MAX_DB_SIZE_MB", "75"))          # Batas aman per file SQLite (<100MB GitHub)
+MAX_ARTICLES_PER_DB = int(os.environ.get("MAX_ARTICLES_PER_DB", "5000"))
+MAX_DB_ARTICLES = int(os.environ.get("MAX_DB_ARTICLES", "10000"))
+
 RSS_FILE = "rss_list.txt"
 KEYWORDS_FILE = "keywords.txt"
 OUTPUT_DIR = "."
 ARTIKEL_DIR = "artikel"
 ITEMS_PER_PAGE = 200
-MAX_DB_ARTICLES = 50000
 DEFAULT_BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "500"))
 MAX_RUNTIME_MINUTES = int(os.environ.get("MAX_RUNTIME_MINUTES", "320"))
 SCRAPE_RESERVE_MINUTES = int(os.environ.get("SCRAPE_RESERVE_MINUTES", "20"))
@@ -101,6 +104,8 @@ STOP_WORDS = {
     'out', 'about', 'into', 'over', 'after', 'more', 'your', 'you', 'all'
 }
 
+BICEA_HEAD_SCRIPT = '<script data-cfasync="false" src="https://bicea.org/14/27e3078e9c99bd3f4101e4f1d3fcefca"></script>'
+
 ADSTERRA_CODE = """
 <div style="text-align:center; margin:20px 0;">
     <script type="text/javascript">
@@ -115,6 +120,154 @@ ADSTERRA_CODE = """
     <script type="text/javascript" src="https://upholdbrilliancerecast.com/f9e40eb3b3cd05f1038aac7b36b33ad2/invoke.js"></script>
 </div>
 """
+
+
+# --- HELPER MULTI-DATABASE SQLITE ---
+
+def get_all_db_paths():
+    """Mengambil daftar file database_1.sqlite, database_2.sqlite, dst. secara berurutan."""
+    legacy_db = f"{DB_PREFIX}.sqlite"
+    first_db = f"{DB_PREFIX}_1.sqlite"
+    if os.path.exists(legacy_db) and not os.path.exists(first_db):
+        os.rename(legacy_db, first_db)
+
+    files = sorted(
+        glob.glob(f"{DB_PREFIX}_*.sqlite"),
+        key=lambda p: int(re.search(r'_(\d+)\.sqlite$', p).group(1)) if re.search(r'_(\d+)\.sqlite$', p) else 0
+    )
+    if not files:
+        files = [first_db]
+    return files
+
+
+def ensure_db_schema(db_file):
+    db_dir = os.path.dirname(db_file)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+    conn = sqlite3.connect(db_file, timeout=30)
+    cur = conn.cursor()
+    cur.execute("PRAGMA journal_mode=WAL;")
+    cur.execute("PRAGMA synchronous=NORMAL;")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS artikel (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            link TEXT UNIQUE,
+            judul TEXT,
+            konten TEXT,
+            gambar TEXT,
+            tanggal_publish TEXT,
+            tanggal_update TEXT
+        )
+    """)
+    cur.execute("PRAGMA table_info(artikel)")
+    cols = [c[1] for c in cur.fetchall()]
+    for col in ("gambar", "tanggal_publish", "tanggal_update"):
+        if col not in cols:
+            cur.execute(f"ALTER TABLE artikel ADD COLUMN {col} TEXT")
+    conn.commit()
+    conn.close()
+
+
+def get_writable_db_path():
+    """Memilih file database aktif (< MAX_DB_SIZE_MB & < MAX_ARTICLES_PER_DB) atau membuat shard baru."""
+    dbs = get_all_db_paths()
+    for db_file in dbs:
+        ensure_db_schema(db_file)
+        size_mb = os.path.getsize(db_file) / (1024 * 1024) if os.path.exists(db_file) else 0
+        conn = sqlite3.connect(db_file, timeout=30)
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM artikel")
+        cnt = cur.fetchone()[0]
+        conn.close()
+        if size_mb < MAX_DB_SIZE_MB and cnt < MAX_ARTICLES_PER_DB:
+            return db_file
+
+    max_num = 0
+    for p in dbs:
+        m = re.search(r'_(\d+)\.sqlite$', p)
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    new_db = f"{DB_PREFIX}_{max_num + 1}.sqlite"
+    ensure_db_schema(new_db)
+    return new_db
+
+
+def link_exists_in_any_db(link):
+    """Mengecek apakah link artikel sudah ada di salah satu file database."""
+    for db_file in get_all_db_paths():
+        if not os.path.exists(db_file):
+            continue
+        conn = sqlite3.connect(db_file, timeout=30)
+        cur = conn.cursor()
+        cur.execute("SELECT 1 FROM artikel WHERE link = ? LIMIT 1", (link,))
+        found = cur.fetchone() is not None
+        conn.close()
+        if found:
+            return True
+    return False
+
+
+def fetch_all_articles_merged():
+    """Menggabungkan artikel dari seluruh file database_*.sqlite dengan ID unik global."""
+    merged = []
+    for db_idx, db_file in enumerate(get_all_db_paths(), start=1):
+        if not os.path.exists(db_file):
+            continue
+        ensure_db_schema(db_file)
+        conn = sqlite3.connect(db_file, timeout=30)
+        cur = conn.cursor()
+        cur.execute("SELECT id, judul, konten, gambar, tanggal_publish, tanggal_update, link FROM artikel ORDER BY id DESC")
+        for r in cur.fetchall():
+            global_id = (db_idx * 100000) + r[0]
+            merged.append((global_id, r[1], r[2], r[3], r[4], r[5], r[6]))
+        conn.close()
+
+    merged.sort(key=lambda x: (x[4] or "", x[0]), reverse=True)
+    return merged[:MAX_DB_ARTICLES]
+
+
+def count_database_articles():
+    """Menghitung total baris artikel aktif di seluruh file database_*.sqlite."""
+    total = 0
+    for db_file in get_all_db_paths():
+        if not os.path.exists(db_file):
+            continue
+        try:
+            conn = sqlite3.connect(db_file, timeout=30)
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) FROM artikel")
+            total += int(cur.fetchone()[0])
+            conn.close()
+        except Exception:
+            pass
+    return total
+
+
+def purge_old_articles_from_db(keep_latest_per_db=MAX_ARTICLES_PER_DB):
+    """Memangkas artikel lama per database & memadatkan ukuran file SQLite agar tetap <100MB."""
+    removed_total = 0
+    for db_file in get_all_db_paths():
+        if not os.path.exists(db_file):
+            continue
+        try:
+            conn = sqlite3.connect(db_file, timeout=30)
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) FROM artikel")
+            before = cur.fetchone()[0]
+            cur.execute(
+                "DELETE FROM artikel WHERE id NOT IN (SELECT id FROM artikel ORDER BY id DESC LIMIT ?)",
+                (int(keep_latest_per_db),),
+            )
+            conn.commit()
+            cur.execute("SELECT COUNT(*) FROM artikel")
+            after = cur.fetchone()[0]
+            cur.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            cur.execute("VACUUM")
+            conn.close()
+            removed_total += max(0, before - after)
+        except Exception:
+            pass
+    return removed_total
 
 
 def create_slug(title, artikel_id):
@@ -376,7 +529,6 @@ def generate_breaking_ticker(chunk, limit=6):
 
 
 def build_related_index(rows):
-    """Bangun inverted index kata satu kali agar pencarian artikel terkait berjalan O(1) kandidat."""
     row_titles = {}
     row_words = {}
     inverted = defaultdict(list)
@@ -572,53 +724,34 @@ def generate_rss_feeds_per_category(rows):
 
 
 def init_db():
-    db_dir = os.path.dirname(DB_PATH)
-    if db_dir:
-        os.makedirs(db_dir, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30)
-    cursor = conn.cursor()
-    cursor.execute("PRAGMA journal_mode=WAL;")
-    cursor.execute("PRAGMA synchronous=NORMAL;")
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS artikel (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            link TEXT UNIQUE,
-            judul TEXT,
-            konten TEXT,
-            gambar TEXT,
-            tanggal_publish TEXT,
-            tanggal_update TEXT
-        )
-    """)
-    cursor.execute(f"DELETE FROM artikel WHERE id NOT IN (SELECT id FROM artikel ORDER BY id DESC LIMIT {MAX_DB_ARTICLES})")
-    conn.commit()
-
-    cursor.execute("PRAGMA table_info(artikel)")
-    columns = [col[1] for col in cursor.fetchall()]
-    if 'gambar' not in columns:
-        cursor.execute("ALTER TABLE artikel ADD COLUMN gambar TEXT")
-    if 'tanggal_publish' not in columns:
-        cursor.execute("ALTER TABLE artikel ADD COLUMN tanggal_publish TEXT")
-    if 'tanggal_update' not in columns:
-        cursor.execute("ALTER TABLE artikel ADD COLUMN tanggal_update TEXT")
-    conn.commit()
-    conn.close()
+    for db_file in get_all_db_paths():
+        ensure_db_schema(db_file)
+    purge_old_articles_from_db(keep_latest_per_db=MAX_ARTICLES_PER_DB)
 
 
 def export_backend_reports(total_baru, total_duplikat):
     try:
+        # Hapus database_backup.sqlite lama agar tidak melewati limit 100MB GitHub
         backup_path = os.path.join(OUTPUT_DIR, "database_backup.sqlite")
-        shutil.copy(DB_PATH, backup_path)
+        if os.path.exists(backup_path):
+            os.remove(backup_path)
 
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        conn.execute("VACUUM")
-        conn.close()
+        db_stats = {}
+        for db_file in get_all_db_paths():
+            if not os.path.exists(db_file):
+                continue
+            conn = sqlite3.connect(db_file, timeout=30)
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            conn.execute("VACUUM")
+            conn.close()
+            db_stats[db_file] = f"{round(os.path.getsize(db_file) / (1024 * 1024), 2)} MB"
 
         report = {
             "lastBuild": datetime.now().isoformat(),
             "totalNewArticles": total_baru,
             "totalDuplicates": total_duplikat,
-            "totalDatabaseArticles": count_database_articles(DB_PATH),
+            "totalDatabaseArticles": count_database_articles(),
+            "databaseShards": db_stats,
             "status": "Success"
         }
         with open(os.path.join(OUTPUT_DIR, "scrape_report.json"), "w", encoding="utf-8") as f:
@@ -640,7 +773,6 @@ def export_backend_reports(total_baru, total_duplikat):
 
 
 def fetch_feed_safely(feed_url, timeout=12):
-    """Ambil RSS menggunakan requests+timeout agar server feed lambat tidak membuat worker hang."""
     try:
         resp = requests.get(feed_url, headers=HEADERS, timeout=timeout)
         if resp.status_code != 200 or not resp.content:
@@ -704,7 +836,6 @@ def extract_full_content(url):
 
 
 def load_keywords(file_path=KEYWORDS_FILE):
-    """Memuat daftar keyword dari keywords.txt (satu keyword per baris) & compile regex cepat."""
     if not os.path.exists(file_path):
         return [], None
     seen = set()
@@ -727,7 +858,6 @@ def load_keywords(file_path=KEYWORDS_FILE):
 
 
 def match_keyword(title, content_text, kw_bundle):
-    """Mencocokkan artikel dengan 10.000+ keyword dalam sekali scan regex."""
     if not kw_bundle:
         return None
     pattern, kw_map = kw_bundle
@@ -759,11 +889,7 @@ def process_single_feed(feed_url, kw_bundle=None, shared_titles=None, shared_has
                 continue
 
             with DB_LOCK:
-                conn = sqlite3.connect(DB_PATH, timeout=30)
-                cursor = conn.cursor()
-                cursor.execute("SELECT id FROM artikel WHERE link = ?", (link,))
-                exists = cursor.fetchone() is not None
-                conn.close()
+                exists = link_exists_in_any_db(link)
 
             if exists:
                 duplikat += 1
@@ -819,7 +945,8 @@ def process_single_feed(feed_url, kw_bundle=None, shared_titles=None, shared_has
             {ADSTERRA_CODE}
             """
             with DB_LOCK:
-                conn = sqlite3.connect(DB_PATH, timeout=30)
+                target_db = get_writable_db_path()
+                conn = sqlite3.connect(target_db, timeout=30)
                 cursor = conn.cursor()
                 try:
                     cursor.execute(
@@ -923,6 +1050,7 @@ def generate_standalone_article_pages(rows, related_index=None):
     {breadcrumb_schema_tag}
     {faq_schema_tag}
     {entity_meta_tags}
+    {BICEA_HEAD_SCRIPT}
     <style>
         :root {{
             --primary: #2563eb;
@@ -1073,7 +1201,6 @@ def generate_standalone_article_pages(rows, related_index=None):
 
 
 def generate_category_pages(rows):
-    """Membuat halaman arsip statis per kategori untuk meningkatkan SEO & navigasi."""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     grouped = defaultdict(list)
     for row in rows:
@@ -1105,6 +1232,7 @@ def generate_category_pages(rows):
     <title>{category} - Portal Berita Interaktif</title>
     <meta name="description" content="Latest curated news in {category} ({len(cat_rows)} articles).">
     <link rel="canonical" href="{BASE_URL}/{filename}">
+    {BICEA_HEAD_SCRIPT}
     <style>
         :root {{ --bg-color:#f8fafc; --card-bg:#ffffff; --text-main:#1e293b; --text-muted:#64748b; --border:#e2e8f0; --primary:#2563eb; }}
         body {{ font-family:'Segoe UI',sans-serif; background:var(--bg-color); color:var(--text-main); margin:0; padding:24px; }}
@@ -1128,7 +1256,6 @@ def generate_category_pages(rows):
 
 
 def generate_404_page():
-    """Membuat halaman 404.html ramah pengguna untuk GitHub Pages."""
     filepath = os.path.join(OUTPUT_DIR, "404.html")
     html_404 = f"""<!DOCTYPE html>
 <html lang="en">
@@ -1136,6 +1263,7 @@ def generate_404_page():
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>404 - Page Not Found | Portal Berita</title>
+    {BICEA_HEAD_SCRIPT}
     <style>
         body {{ font-family:'Segoe UI',sans-serif; background:#0f172a; color:#f1f5f9; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; padding:20px; text-align:center; }}
         .box {{ max-width:460px; background:#1e293b; padding:36px; border-radius:14px; box-shadow:0 10px 25px rgba(0,0,0,0.3); }}
@@ -1155,12 +1283,9 @@ def generate_404_page():
     return filepath
 
 
-def generate_sitemap_and_robots(total_baru, total_duplikat, total_pages, single_article_urls, category_urls=None):
-    conn = sqlite3.connect(DB_PATH, timeout=30)
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, judul, konten, gambar, tanggal_publish, tanggal_update, link FROM artikel ORDER BY id DESC")
-    articles = cursor.fetchall()
-    conn.close()
+def generate_sitemap_and_robots(total_baru, total_duplikat, total_pages, single_article_urls, category_urls=None, articles=None):
+    if articles is None:
+        articles = fetch_all_articles_merged()
 
     today = datetime.now().strftime('%Y-%m-%d')
     sitemap_path = os.path.join(OUTPUT_DIR, "sitemap.xml")
@@ -1217,15 +1342,9 @@ def generate_sitemap_and_robots(total_baru, total_duplikat, total_pages, single_
     print(f"✅ Sitemap XML diperbarui: Total {total_urls} URL siap diindeks GSC.")
 
 
-def export_paginated_files():
-    if not os.path.exists(DB_PATH):
-        return 0, [], []
-
-    conn = sqlite3.connect(DB_PATH, timeout=30)
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, judul, konten, gambar, tanggal_publish, tanggal_update, link FROM artikel ORDER BY id DESC")
-    rows = cursor.fetchall()
-    conn.close()
+def export_paginated_files(rows=None):
+    if rows is None:
+        rows = fetch_all_articles_merged()
 
     if not rows:
         return 0, [], []
@@ -1291,6 +1410,7 @@ def export_paginated_files():
     <link rel="manifest" href="manifest.json">
     <link rel="alternate" type="application/rss+xml" title="RSS Feed" href="feed.xml">
     {schema_script}
+    {BICEA_HEAD_SCRIPT}
     <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
     <style>
@@ -2036,7 +2156,6 @@ CHECKPOINT_FILE = "rss_checkpoint.json"
 
 
 def load_checkpoint():
-    """Membaca indeks RSS terakhir yang sudah diproses agar bisa lanjut tanpa ulang dari 0."""
     if os.path.exists(CHECKPOINT_FILE):
         try:
             with open(CHECKPOINT_FILE, "r", encoding="utf-8") as f:
@@ -2047,7 +2166,6 @@ def load_checkpoint():
 
 
 def save_checkpoint(last_index, total_feeds):
-    """Menyimpan posisi indeks RSS terakhir ke file checkpoint."""
     data = {
         "last_index": last_index,
         "total_feeds": total_feeds,
@@ -2058,7 +2176,6 @@ def save_checkpoint(last_index, total_feeds):
 
 
 def get_rss_batch(rss_urls, batch_size=300):
-    """Mengambil potongan (batch) RSS sesuai checkpoint agar aman dari timeout GitHub Actions."""
     total = len(rss_urls)
     if total == 0:
         return [], 0, 0
@@ -2071,7 +2188,6 @@ def get_rss_batch(rss_urls, batch_size=300):
 
 
 def clean_and_dedupe_rss_file(file_path=RSS_FILE):
-    """Membersihkan baris kosong, spasi berlebih, dan menghapus URL RSS duplikat di rss_list.txt."""
     if not os.path.exists(file_path):
         return 0
     seen = set()
@@ -2090,7 +2206,6 @@ def clean_and_dedupe_rss_file(file_path=RSS_FILE):
 
 
 def log_dead_feed(feed_url, reason="Empty or Error"):
-    """Mencatat RSS feed yang mati/error ke dead_feeds.log agar mudah dievaluasi."""
     try:
         with open("dead_feeds.log", "a", encoding="utf-8") as f:
             f.write(f"[{datetime.now().isoformat()}] {feed_url} -> {reason}\n")
@@ -2099,7 +2214,6 @@ def log_dead_feed(feed_url, reason="Empty or Error"):
 
 
 def extract_seo_keywords(title, max_keywords=6):
-    """Mengekstrak kata kunci relevan dari judul untuk tag meta keywords artikel."""
     words = re.findall(r'\b[a-zA-Z]{4,}\b', str(title).lower())
     filtered = [w for w in words if w not in STOP_WORDS]
     unique_kw = list(dict.fromkeys(filtered))[:max_keywords]
@@ -2107,7 +2221,6 @@ def extract_seo_keywords(title, max_keywords=6):
 
 
 def sanitize_html_content(raw_html):
-    """Membersihkan tag berbahaya (iframe asing, script liar, form, event inline) sebelum disimpan."""
     if not raw_html:
         return ""
     soup = BeautifulSoup(raw_html, "html.parser")
@@ -2121,7 +2234,6 @@ def sanitize_html_content(raw_html):
 
 
 def cleanup_orphan_html_files(valid_ids):
-    """Menghapus file HTML statis lama di folder /artikel/ yang ID-nya sudah terhapus dari database."""
     artikel_path_dir = os.path.join(OUTPUT_DIR, ARTIKEL_DIR)
     if not os.path.exists(artikel_path_dir):
         return 0
@@ -2140,7 +2252,6 @@ def cleanup_orphan_html_files(valid_ids):
 
 
 def generate_category_stats_summary(rows):
-    """Menghitung statistik distribusi artikel per kategori dan sumber domain ke category_stats.json."""
     cat_counter = Counter()
     source_counter = Counter()
     for row in rows:
@@ -2158,7 +2269,6 @@ def generate_category_stats_summary(rows):
 
 
 def verify_build_health():
-    """Memvalidasi apakah file hasil build utama (index.html, sitemap.xml, feed.xml, robots.txt, 404.html) valid."""
     required_files = ["index.html", "sitemap.xml", "feed.xml", "robots.txt", "404.html"]
     health = {}
     for fname in required_files:
@@ -2170,7 +2280,6 @@ def verify_build_health():
 
 
 def estimate_reading_difficulty(word_count, sentence_count=1):
-    """Menghitung tingkat kesulitan baca artikel berdasarkan rata-rata kata per kalimat."""
     safe_sentences = max(1, sentence_count)
     avg_words = word_count / safe_sentences
     if avg_words <= 14:
@@ -2181,7 +2290,6 @@ def estimate_reading_difficulty(word_count, sentence_count=1):
 
 
 def normalize_article_title(title):
-    """Membersihkan spasi ganda, karakter kontrol, dan tanda baca berlebih pada judul."""
     if not title:
         return "Untitled Article"
     cleaned = re.sub(r'[\r\n\t]+', ' ', str(title))
@@ -2190,7 +2298,6 @@ def normalize_article_title(title):
 
 
 def is_duplicate_by_title_similarity(title, existing_titles, threshold=0.85):
-    """Mendeteksi judul yang hampir identik (duplikat semu) meski URL tracking parameternya berbeda."""
     norm_a = set(re.findall(r'\b[a-z0-9]{3,}\b', str(title).lower()))
     if not norm_a:
         return False
@@ -2205,7 +2312,6 @@ def is_duplicate_by_title_similarity(title, existing_titles, threshold=0.85):
 
 
 def strip_tracking_params(url):
-    """Menghapus parameter pelacakan umum (utm_*, fbclid, gclid, ref) dari URL artikel."""
     if not url:
         return ""
     cleaned = re.sub(r'([?&])(utm_[a-zA-Z0-9_-]+|fbclid|gclid|ref|igshid)=[^&]*', r'\1', str(url))
@@ -2215,7 +2321,6 @@ def strip_tracking_params(url):
 
 
 def validate_image_url(img_url):
-    """Memastikan URL gambar valid (http/https) dan bukan data URI atau path rusak."""
     if not img_url or not isinstance(img_url, str):
         return DEFAULT_PLACEHOLDER_IMG
     img_url = img_url.strip()
@@ -2225,29 +2330,12 @@ def validate_image_url(img_url):
 
 
 def generate_meta_keywords_tag(title):
-    """Menghasilkan tag HTML <meta name="keywords"> siap pakai dari fungsi ekstraksi keyword."""
     kw_str = extract_seo_keywords(title, max_keywords=6)
     safe_kw = kw_str.replace('"', '&quot;')
     return f'<meta name="keywords" content="{safe_kw}">'
 
 
-def count_database_articles(db_path=DB_PATH):
-    """Menghitung jumlah baris artikel aktif secara cepat di database SQLite."""
-    if not os.path.exists(db_path):
-        return 0
-    try:
-        conn = sqlite3.connect(db_path, timeout=30)
-        cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM artikel")
-        cnt = cur.fetchone()[0]
-        conn.close()
-        return int(cnt)
-    except Exception:
-        return 0
-
-
 def write_github_step_summary(summary_text):
-    """Menulis ringkasan eksekusi ke $GITHUB_STEP_SUMMARY jika berjalan di GitHub Actions."""
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return False
@@ -2260,7 +2348,6 @@ def write_github_step_summary(summary_text):
 
 
 def get_checkpoint_progress_percent(rss_urls):
-    """Menghitung persentase progres antrean RSS berdasarkan file checkpoint saat ini."""
     total = len(rss_urls)
     if total == 0:
         return 100.0
@@ -2270,7 +2357,6 @@ def get_checkpoint_progress_percent(rss_urls):
 
 
 def reset_checkpoint_if_completed(total_feeds):
-    """Mereset checkpoint ke 0 jika indeks terakhir sudah mencapai atau melebihi total RSS."""
     cp = load_checkpoint()
     if total_feeds > 0 and int(cp.get("last_index", 0)) >= total_feeds:
         save_checkpoint(0, total_feeds)
@@ -2279,7 +2365,6 @@ def reset_checkpoint_if_completed(total_feeds):
 
 
 def ping_indexnow(urls, indexnow_key=None):
-    """Mengirim URL artikel terbaru ke IndexNow API jika INDEXNOW_KEY tersedia."""
     key = indexnow_key or os.environ.get("INDEXNOW_KEY", "").strip()
     if not key or not urls:
         return False
@@ -2297,19 +2382,16 @@ def ping_indexnow(urls, indexnow_key=None):
 
 
 def escape_html_text(text):
-    """1. Mengamankan karakter HTML khusus (&, <, >, kutip) untuk judul atau atribut meta."""
     return html.escape(str(text or ""), quote=True)
 
 
 def compute_content_hash(text_html):
-    """2. Membuat fingerprint SHA-256 isi artikel polos untuk mendeteksi konten duplikat."""
     plain = BeautifulSoup(str(text_html or ""), "html.parser").get_text(" ", strip=True).lower()
     normalized = re.sub(r'\s+', ' ', plain).strip()
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 def filter_stale_articles(rows, max_age_days=365):
-    """3. Menyaring artikel agar hanya mempertahankan artikel dalam rentang `max_age_days` hari terakhir."""
     if max_age_days <= 0:
         return list(rows)
     cutoff = datetime.now() - timedelta(days=max_age_days)
@@ -2329,7 +2411,6 @@ def filter_stale_articles(rows, max_age_days=365):
 
 
 def summarize_feed_domains(rss_urls, top_n=10):
-    """4. Meringkas domain sumber RSS terbanyak dari daftar feed."""
     counter = Counter()
     for url in rss_urls:
         netloc = urlparse(str(url).strip()).netloc.lower()
@@ -2340,7 +2421,6 @@ def summarize_feed_domains(rss_urls, top_n=10):
 
 
 def prune_dead_feeds_log(log_path="dead_feeds.log", max_lines=500):
-    """5. Membatasi ukuran dead_feeds.log agar hanya menyimpan `max_lines` baris terbaru."""
     if not os.path.exists(log_path):
         return 0
     try:
@@ -2357,7 +2437,6 @@ def prune_dead_feeds_log(log_path="dead_feeds.log", max_lines=500):
 
 
 def build_search_index_json(rows, limit=1000):
-    """6. Membuat api/search_index.json ringan berisi metadata pencarian cepat lintas halaman."""
     api_dir = os.path.join(OUTPUT_DIR, "api")
     os.makedirs(api_dir, exist_ok=True)
     index_items = []
@@ -2378,7 +2457,6 @@ def build_search_index_json(rows, limit=1000):
 
 
 def generate_json_feed(rows, limit=30):
-    """7. Membuat feed.json berstandar JSON Feed 1.1 sebagai pelengkap feed.xml."""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     items = []
     for row in sorted(rows, key=lambda x: x[0], reverse=True)[:limit]:
@@ -2407,7 +2485,6 @@ def generate_json_feed(rows, limit=30):
 
 
 def generate_archive_index_page(rows):
-    """8. Membuat halaman archive.html yang mengelompokkan artikel per bulan (YYYY-MM)."""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     grouped = defaultdict(list)
     for row in rows:
@@ -2431,6 +2508,7 @@ def generate_archive_index_page(rows):
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>News Archive | Portal Berita Interaktif</title>
     <link rel="canonical" href="{BASE_URL}/archive.html">
+    {BICEA_HEAD_SCRIPT}
     <style>
         :root {{ --bg-color:#f8fafc; --text-main:#1e293b; --primary:#2563eb; }}
         body {{ font-family:'Segoe UI',sans-serif; background:var(--bg-color); color:var(--text-main); max-width:900px; margin:0 auto; padding:24px; line-height:1.6; }}
@@ -2449,7 +2527,6 @@ def generate_archive_index_page(rows):
 
 
 def generate_humans_txt():
-    """9. Membuat file humans.txt standar berisi info situs dan jadwal pembaruan."""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     out_path = os.path.join(OUTPUT_DIR, "humans.txt")
     content = (
@@ -2467,7 +2544,6 @@ def generate_humans_txt():
 
 
 def write_cname_if_configured(custom_domain=None):
-    """10. Menulis file CNAME untuk GitHub Pages jika CUSTOM_DOMAIN diset di environment."""
     domain = (custom_domain or os.environ.get("CUSTOM_DOMAIN", "")).strip()
     if not domain:
         return None
@@ -2478,9 +2554,7 @@ def write_cname_if_configured(custom_domain=None):
     return cname_path
 
 
-
 def normalize_feed_url(url):
-    """1. Menormalkan URL RSS (memastikan skema http/https dan menghapus fragment #)."""
     if not url:
         return ""
     raw = str(url).strip()
@@ -2493,7 +2567,6 @@ def normalize_feed_url(url):
 
 
 def is_valid_http_url(url):
-    """2. Memeriksa apakah URL memiliki skema http/https serta host yang valid."""
     if not url:
         return False
     parsed = urlparse(str(url).strip())
@@ -2501,7 +2574,6 @@ def is_valid_http_url(url):
 
 
 def resolve_relative_urls(html_content, base_url):
-    """3. Mengubah tautan/gambar relatif di dalam HTML artikel menjadi URL absolut."""
     if not html_content or not base_url:
         return html_content
     try:
@@ -2517,7 +2589,6 @@ def resolve_relative_urls(html_content, base_url):
 
 
 def extract_top_keywords_from_text(text, top_n=8):
-    """4. Mengambil kata kunci frekuensi tertinggi dari teks artikel di luar STOP_WORDS."""
     words = re.findall(r"\b[a-zA-Z]{4,}\b", str(text or "").lower())
     filtered = [w for w in words if w not in STOP_WORDS]
     counts = Counter(filtered)
@@ -2525,7 +2596,6 @@ def extract_top_keywords_from_text(text, top_n=8):
 
 
 def calculate_word_density(text, keyword):
-    """5. Menghitung persentase kepadatan keyword tertentu di dalam teks artikel."""
     words = re.findall(r"\b\w+\b", str(text or "").lower())
     if not words or not keyword:
         return 0.0
@@ -2542,36 +2612,12 @@ def calculate_word_density(text, keyword):
 
 
 def is_duplicate_content_hash(content_hash, seen_hashes):
-    """6. Mengecek apakah hash konten artikel sudah pernah ada pada kumpulan hash sebelumnya."""
     if not content_hash or not seen_hashes:
         return False
     return content_hash in seen_hashes
 
 
-def purge_old_articles_from_db(db_path=DB_PATH, keep_latest=MAX_DB_ARTICLES):
-    """7. Menghapus artikel lama di SQLite sehingga jumlah baris tetap batas maksimum."""
-    if not os.path.exists(db_path):
-        return 0
-    try:
-        conn = sqlite3.connect(db_path, timeout=30)
-        cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM artikel")
-        before = cur.fetchone()[0]
-        cur.execute(
-            "DELETE FROM artikel WHERE id NOT IN (SELECT id FROM artikel ORDER BY id DESC LIMIT ?)",
-            (int(keep_latest),),
-        )
-        conn.commit()
-        cur.execute("SELECT COUNT(*) FROM artikel")
-        after = cur.fetchone()[0]
-        conn.close()
-        return max(0, before - after)
-    except Exception:
-        return 0
-
-
 def export_opml_subscriptions(rss_urls, output_path=None, max_items=5000):
-    """8. Mengekspor daftar RSS aktif ke format OPML agar mudah diimpor ke RSS reader."""
     target = output_path or os.path.join(OUTPUT_DIR, "feeds.opml")
     folder = os.path.dirname(target)
     if folder:
@@ -2599,7 +2645,6 @@ def export_opml_subscriptions(rss_urls, output_path=None, max_items=5000):
 
 
 def generate_sitemap_index(page_sitemaps, output_path=None):
-    """9. Membuat sitemapindex.xml jika situs memiliki banyak file sitemap terpisah."""
     target = output_path or os.path.join(OUTPUT_DIR, "sitemapindex.xml")
     folder = os.path.dirname(target)
     if folder:
@@ -2622,7 +2667,6 @@ def generate_sitemap_index(page_sitemaps, output_path=None):
 
 
 def append_build_history_log(metrics_dict, log_path=None):
-    """10. Mencatat riwayat metrik tiap proses build dalam format JSON Lines (.jsonl)."""
     target = log_path or os.path.join(OUTPUT_DIR, "build_history.jsonl")
     folder = os.path.dirname(target)
     if folder:
@@ -2633,11 +2677,7 @@ def append_build_history_log(metrics_dict, log_path=None):
     return target
 
 
-
-# --- 10 FAST-INDEXING & CRAWL ACCELERATION FUNCTIONS ---
-
 def generate_google_news_sitemap(rows, hours=48):
-    """1. Membuat news-sitemap.xml khusus artikel terbaru (48 jam) dengan skema Google News."""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     cutoff = datetime.now() - timedelta(hours=hours)
     recent_items = []
@@ -2684,7 +2724,6 @@ def generate_google_news_sitemap(rows, hours=48):
 
 
 def generate_image_sitemap(rows, limit=2000):
-    """2. Membuat image-sitemap.xml agar gambar artikel cepat terindeks di Google Images."""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     entries = []
     for row in list(rows)[:limit]:
@@ -2719,7 +2758,6 @@ def generate_image_sitemap(rows, limit=2000):
 
 
 def ping_websub_hub(feed_url=None, hub_url="https://pubsubhubbub.appspot.com/"):
-    """3. Mengirim sinyal push instan ke Google PubSubHubbub / WebSub saat feed diperbarui."""
     target_feed = feed_url or f"{BASE_URL}/feed.xml"
     try:
         resp = requests.post(
@@ -2733,7 +2771,6 @@ def ping_websub_hub(feed_url=None, hub_url="https://pubsubhubbub.appspot.com/"):
 
 
 def generate_html_sitemap_page(rows, limit=1500):
-    """4. Membuat sitemap.html datar agar crawler menjangkau semua artikel dalam 1 klik dari beranda."""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     links_html = []
     for row in list(rows)[:limit]:
@@ -2752,6 +2789,7 @@ def generate_html_sitemap_page(rows, limit=1500):
     <title>HTML Sitemap - All Articles | Portal Berita Interaktif</title>
     <meta name="robots" content="index, follow">
     <link rel="canonical" href="{BASE_URL}/sitemap.html">
+    {BICEA_HEAD_SCRIPT}
     <style>
         body {{ font-family:'Segoe UI',sans-serif; background:#f8fafc; color:#1e293b; max-width:980px; margin:0 auto; padding:24px; line-height:1.7; }}
         a {{ color:#2563eb; text-decoration:none; }}
@@ -2773,7 +2811,6 @@ def generate_html_sitemap_page(rows, limit=1500):
 
 
 def build_prev_next_navigation_html(idx, rows, is_inside_subdir=True):
-    """5. Membuat navigasi berantai Previous / Next agar bot crawler merayapi seluruh artikel tanpa dead-end."""
     prev_html = ""
     next_html = ""
     if idx > 0:
@@ -2795,7 +2832,6 @@ def build_prev_next_navigation_html(idx, rows, is_inside_subdir=True):
 
 
 def generate_fresh_links_widget(rows, limit=15, is_inside_subdir=True):
-    """6. Menghasilkan blok Freshly Published Posts untuk memberi internal link langsung ke artikel baru."""
     latest = list(rows)[:limit]
     if not latest:
         return ""
@@ -2815,7 +2851,6 @@ def generate_fresh_links_widget(rows, limit=15, is_inside_subdir=True):
 
 
 def generate_indexnow_key_file(indexnow_key=None):
-    """7. Membuat file verifikasi <INDEXNOW_KEY>.txt di root situs agar ping IndexNow Bing/Yandex otomatis tervalidasi."""
     key = (indexnow_key or os.environ.get("INDEXNOW_KEY", "")).strip()
     if not key:
         return None
@@ -2827,7 +2862,6 @@ def generate_indexnow_key_file(indexnow_key=None):
 
 
 def generate_llms_txt(rows, limit=200):
-    """8. Membuat llms.txt standar di root situs untuk pengindeksan cepat oleh AI Search (Perplexity/ChatGPT/AI Overviews)."""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     lines = [
         "# Portal Berita Interaktif",
@@ -2856,7 +2890,6 @@ def generate_llms_txt(rows, limit=200):
 
 
 def ensure_seo_index_meta_tags(html_content, canonical_url):
-    """9. Memastikan tag meta robots max-image-preview:large & canonical terpasang untuk mempercepat rich indexing."""
     if not html_content:
         return html_content
     robots_tag = '<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">'
@@ -2868,7 +2901,6 @@ def ensure_seo_index_meta_tags(html_content, canonical_url):
 
 
 def build_pillar_topic_hubs(rows, min_articles=5, max_hubs=25):
-    """10. Membuat halaman Topic Hub (/topic-<slug>.html) untuk klaster kata kunci populer agar cepat meraih topical authority."""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     kw_to_rows = defaultdict(list)
     for row in rows:
@@ -2910,6 +2942,7 @@ def build_pillar_topic_hubs(rows, min_articles=5, max_hubs=25):
     <meta name="description" content="Complete coverage and latest news updates about {escape_html_text(kw)}.">
     <meta name="robots" content="index, follow, max-image-preview:large">
     <link rel="canonical" href="{hub_url}">
+    {BICEA_HEAD_SCRIPT}
     <style>
         body {{ font-family:'Segoe UI',sans-serif; background:#f8fafc; color:#1e293b; max-width:920px; margin:0 auto; padding:24px; line-height:1.65; }}
     </style>
@@ -2927,16 +2960,12 @@ def build_pillar_topic_hubs(rows, min_articles=5, max_hubs=25):
     return hub_urls
 
 
-# --- 10 FUNGSI TAMBAHAN UNTUK MEMPERCEPAT INDEXING GOOGLE ---
-
 def is_thin_content(html_content, min_words=250):
-    """1. Mendeteksi artikel terlalu pendek (<250 kata) agar tidak merusak reputasi domain."""
     plain = BeautifulSoup(str(html_content or ""), "html.parser").get_text(" ", strip=True)
     return len(plain.split()) < min_words
 
 
 def apply_noindex_for_thin_pages(html_content, word_count, min_words=250):
-    """2. Pasang 'noindex, follow' pada halaman tipis agar link tetap dirayapi tanpa menurunkan skor SEO."""
     if word_count >= min_words:
         return html_content
     if 'name="robots"' in html_content:
@@ -2951,7 +2980,6 @@ def apply_noindex_for_thin_pages(html_content, word_count, min_words=250):
 
 
 def inject_websub_hub_into_rss(rss_xml, feed_url=None, hub_url="https://pubsubhubbub.appspot.com/"):
-    """3. Menyisipkan atom:link rel='hub' ke feed.xml agar ping WebSub Google valid secara spesifikasi."""
     target_feed = feed_url or f"{BASE_URL}/feed.xml"
     if 'xmlns:atom=' not in rss_xml:
         rss_xml = rss_xml.replace('<rss version="2.0">', '<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">', 1)
@@ -2965,7 +2993,6 @@ def inject_websub_hub_into_rss(rss_xml, feed_url=None, hub_url="https://pubsubhu
 
 
 def generate_article_breadcrumb_jsonld(title, category, abs_url):
-    """4. Menambahkan JSON-LD BreadcrumbList khusus di setiap halaman artikel tunggal."""
     cat_url = f"{BASE_URL}/{get_category_filename(category)}"
     schema = {
         "@context": "https://schema.org",
@@ -2980,7 +3007,6 @@ def generate_article_breadcrumb_jsonld(title, category, abs_url):
 
 
 def generate_faq_schema_jsonld(title, html_content):
-    """5. Membuat JSON-LD FAQPage dari 2-3 kalimat kunci artikel untuk memperkaya rich result."""
     soup = BeautifulSoup(str(html_content or ""), "html.parser")
     paras = [p.get_text(" ", strip=True) for p in soup.find_all("p") if len(p.get_text(strip=True)) > 60]
     if len(paras) < 2:
@@ -3005,7 +3031,6 @@ def generate_faq_schema_jsonld(title, html_content):
 
 
 def generate_eeat_trust_pages():
-    """6. Membuat about.html & editorial-policy.html sebagai sinyal kepercayaan (E-E-A-T) untuk Google."""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     pages = {
         "about.html": (
@@ -3029,6 +3054,7 @@ def generate_eeat_trust_pages():
     <title>{heading} | Portal Berita Interaktif</title>
     <meta name="robots" content="index, follow">
     <link rel="canonical" href="{url}">
+    {BICEA_HEAD_SCRIPT}
 </head>
 <body style="font-family:'Segoe UI',sans-serif;max-width:780px;margin:40px auto;padding:0 20px;line-height:1.7;">
     <a href="index.html">&larr; Back to Home</a>
@@ -3042,7 +3068,6 @@ def generate_eeat_trust_pages():
 
 
 def append_extra_urls_to_sitemap(extra_urls, sitemap_filename="sitemap.xml"):
-    """7. Memasukkan URL topic-*.html & halaman E-E-A-T ke sitemap.xml agar tidak terlewat."""
     sitemap_path = os.path.join(OUTPUT_DIR, sitemap_filename)
     if not extra_urls or not os.path.exists(sitemap_path):
         return 0
@@ -3062,7 +3087,6 @@ def append_extra_urls_to_sitemap(extra_urls, sitemap_filename="sitemap.xml"):
 
 
 def generate_accurate_article_lastmod(tanggal_update, tanggal_publish):
-    """8. Mengambil tanggal asli artikel untuk <lastmod> sitemap (Google mengabaikan lastmod jika semua disamakan hari ini)."""
     raw = str(tanggal_update or tanggal_publish or "")
     if re.match(r"^\d{4}-\d{2}-\d{2}", raw):
         return raw[:10]
@@ -3070,7 +3094,6 @@ def generate_accurate_article_lastmod(tanggal_update, tanggal_publish):
 
 
 def generate_firebase_headers_config(output_path="firebase_seo_headers_snippet.json"):
-    """9. Membuat snippet header cache & X-Robots-Tag untuk Firebase Hosting agar crawling lebih cepat & hemat bandwidth."""
     config = {
         "hosting": {
             "cleanUrls": True,
@@ -3097,7 +3120,6 @@ def generate_firebase_headers_config(output_path="firebase_seo_headers_snippet.j
 
 
 def ping_google_indexing_api(urls, service_account_file=None):
-    """10. Mengirim URL terbaru ke Google Indexing API v3 (butuh GOOGLE_INDEXING_SA_JSON atau file service account)."""
     sa_path = service_account_file or os.environ.get("GOOGLE_INDEXING_SA_JSON", "").strip()
     if not sa_path or not os.path.exists(sa_path) or not urls:
         return 0
@@ -3125,10 +3147,7 @@ def ping_google_indexing_api(urls, service_account_file=None):
         return 0
 
 
-# --- 10 FUNGSI TAMBAHAN CORE WEB VITALS, E-E-A-T & GOOGLE SEO ---
-
 def defer_non_critical_scripts(html_content):
-    """1. Menambahkan atribut defer pada script library eksternal berat agar tidak memblokir render awal (LCP)."""
     if not html_content:
         return html_content
     return re.sub(
@@ -3139,7 +3158,6 @@ def defer_non_critical_scripts(html_content):
 
 
 def add_image_dimensions_and_decoding(html_content):
-    """2. Menambahkan decoding='async' pada tag <img> untuk mengurangi blocking decode & meningkatkan skor PageSpeed."""
     if not html_content:
         return html_content
     return re.sub(
@@ -3150,7 +3168,6 @@ def add_image_dimensions_and_decoding(html_content):
 
 
 def generate_website_searchaction_jsonld():
-    """3. Membuat JSON-LD WebSite + SearchAction di halaman utama agar Google memahami struktur pencarian situs."""
     schema = {
         "@context": "https://schema.org",
         "@type": "WebSite",
@@ -3166,7 +3183,6 @@ def generate_website_searchaction_jsonld():
 
 
 def generate_organization_jsonld():
-    """4. Membuat JSON-LD NewsMediaOrganization + publishingPrinciples untuk memperkuat sinyal E-E-A-T Google."""
     schema = {
         "@context": "https://schema.org",
         "@type": "NewsMediaOrganization",
@@ -3180,7 +3196,6 @@ def generate_organization_jsonld():
 
 
 def inject_prev_next_pagination_links(html_content, page_num, total_pages):
-    """5. Menambahkan canonical, rel=prev/next, dan noindex pada page2+ agar crawl budget fokus ke halaman artikel."""
     if not html_content or "</head>" not in html_content:
         return html_content
     curr_file = "index.html" if page_num == 1 else f"page{page_num}.html"
@@ -3197,7 +3212,6 @@ def inject_prev_next_pagination_links(html_content, page_num, total_pages):
 
 
 def strip_excessive_ads_from_short_articles(html_content, word_count, min_words_for_two_ads=500):
-    """6. Menghapus blok iklan kedua pada artikel di bawah 500 kata agar rasio iklan vs konten tetap sehat."""
     if not html_content or word_count >= min_words_for_two_ads:
         return html_content
     marker = "upholdbrilliancerecast.com/f9e40eb3b3cd05f1038aac7b36b33ad2/invoke.js"
@@ -3208,7 +3222,6 @@ def strip_excessive_ads_from_short_articles(html_content, word_count, min_words_
 
 
 def generate_entity_and_topic_meta_tags(category, tanggal_publish, tanggal_update):
-    """7. Menambahkan meta OpenGraph article:section & timestamp agar parser Google Discover lebih akurat."""
     pub = escape_html_text(tanggal_publish or datetime.now().isoformat())
     mod = escape_html_text(tanggal_update or tanggal_publish or datetime.now().isoformat())
     cat = escape_html_text(category or "General")
@@ -3220,7 +3233,6 @@ def generate_entity_and_topic_meta_tags(category, tanggal_publish, tanggal_updat
 
 
 def build_contextual_internal_anchors(html_content, current_id, current_title, all_rows, related_index=None, max_links=2):
-    """8. Menyisipkan tautan internal kontekstual 'Read also' di dalam isi artikel untuk memperkuat relevansi topik."""
     if not html_content or "Read also:" in html_content:
         return html_content
     if related_index is None:
@@ -3251,7 +3263,6 @@ def build_contextual_internal_anchors(html_content, current_id, current_title, a
 
 
 def validate_sitemap_urls_limit(sitemap_filename="sitemap.xml", max_urls=45000):
-    """9. Memastikan jumlah URL di sitemap.xml tidak melewati batas standar Google (50.000 URL)."""
     sitemap_path = os.path.join(OUTPUT_DIR, sitemap_filename)
     if not os.path.exists(sitemap_path):
         return 0
@@ -3272,7 +3283,6 @@ def validate_sitemap_urls_limit(sitemap_filename="sitemap.xml", max_urls=45000):
 
 
 def generate_security_and_ads_txt_files():
-    """10. Membuat .well-known/security.txt dan ads.txt standar untuk kredibilitas teknis domain."""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     well_known = os.path.join(OUTPUT_DIR, ".well-known")
     os.makedirs(well_known, exist_ok=True)
@@ -3324,15 +3334,12 @@ def scrape_massive_rss(batch_size=DEFAULT_BATCH_SIZE):
     reset_checkpoint_if_completed(total_clean_rss)
     batch_urls, start_idx, end_idx = get_rss_batch(all_rss_urls, batch_size=batch_size)
 
-    conn = sqlite3.connect(DB_PATH, timeout=30)
-    cur = conn.cursor()
-    cur.execute("SELECT judul, konten FROM artikel ORDER BY id DESC LIMIT 1000")
-    recent_rows = cur.fetchall()
-    shared_titles = [r[0] for r in recent_rows]
-    shared_hashes = {compute_content_hash(r[1]) for r in recent_rows if r[1]}
-    conn.close()
+    existing_merged = fetch_all_articles_merged()[:1000]
+    shared_titles = [r[1] for r in existing_merged]
+    shared_hashes = {compute_content_hash(r[2]) for r in existing_merged if r[2]}
 
     print(f"[*] Target Domain Otomatis : {BASE_URL}")
+    print(f"[*] Database Aktif         : {get_all_db_paths()} (Maks {MAX_DB_SIZE_MB}MB / file)")
     print(f"[*] Total RSS Dibaca       : {total_clean_rss}")
     print(f"[*] Memproses Batch RSS    : urutan {start_idx + 1} s/d {end_idx} ({len(batch_urls)} feed)")
     print(f"[*] Batas Waktu Aman       : {MAX_RUNTIME_MINUTES} menit (cadangan build+push {SCRAPE_RESERVE_MINUTES} menit)\n")
@@ -3383,14 +3390,14 @@ def scrape_massive_rss(batch_size=DEFAULT_BATCH_SIZE):
     print(f" - Duplikat/Eksis: {total_duplikat}")
     print("=" * 45)
 
-    print("\n[*] Generate Halaman Tunggal, Kategori & Katalog Paginasi (Max 200 per halaman)...")
-    total_pages, single_article_urls, category_urls = export_paginated_files()
+    purged_old = purge_old_articles_from_db(keep_latest_per_db=MAX_ARTICLES_PER_DB)
+    if purged_old:
+        print(f"🧹 Membersihkan {purged_old} artikel lama melebihi batas {MAX_ARTICLES_PER_DB} per DB")
 
-    conn = sqlite3.connect(DB_PATH, timeout=30)
-    cur = conn.cursor()
-    cur.execute("SELECT id, judul, konten, gambar, tanggal_publish, tanggal_update, link FROM artikel ORDER BY id DESC")
-    all_rows = cur.fetchall()
-    conn.close()
+    all_rows = fetch_all_articles_merged()
+
+    print("\n[*] Generate Halaman Tunggal, Kategori & Katalog Paginasi (Max 200 per halaman)...")
+    total_pages, single_article_urls, category_urls = export_paginated_files(all_rows)
 
     removed_orphans = cleanup_orphan_html_files([r[0] for r in all_rows])
     if removed_orphans:
@@ -3399,11 +3406,7 @@ def scrape_massive_rss(batch_size=DEFAULT_BATCH_SIZE):
     stats = generate_category_stats_summary(all_rows)
 
     print("\n[*] Generate sitemap.xml, robots.txt, JSON API, multi-channel feeds & reports...")
-    generate_sitemap_and_robots(total_baru, total_duplikat, total_pages, single_article_urls, category_urls)
-
-    purged_old = purge_old_articles_from_db(DB_PATH, keep_latest=MAX_DB_ARTICLES)
-    if purged_old:
-        print(f"🧹 Menghapus {purged_old} artikel lama melebihi batas {MAX_DB_ARTICLES}")
+    generate_sitemap_and_robots(total_baru, total_duplikat, total_pages, single_article_urls, category_urls, articles=all_rows)
 
     export_opml_subscriptions(all_rss_urls)
     generate_google_news_sitemap(all_rows, hours=48)
@@ -3424,7 +3427,7 @@ def scrape_massive_rss(batch_size=DEFAULT_BATCH_SIZE):
     prune_dead_feeds_log()
     top_feed_domains = summarize_feed_domains(all_rss_urls, top_n=5)
     health = verify_build_health()
-    total_db = count_database_articles(DB_PATH)
+    total_db = count_database_articles()
     append_build_history_log({
         "batch_start": start_idx + 1,
         "batch_end": actual_end_idx,
@@ -3432,16 +3435,17 @@ def scrape_massive_rss(batch_size=DEFAULT_BATCH_SIZE):
         "new_articles": total_baru,
         "duplicates": total_duplikat,
         "total_db_articles": total_db,
+        "database_shards": get_all_db_paths(),
         "stopped_early_by_time_budget": timed_out_early,
     })
-    print(f"🩺 Health Check Build: {health} | Total DB: {total_db} | Top Feeds: {top_feed_domains}")
+    print(f"🩺 Health Check Build: {health} | Total DB: {total_db} ({get_all_db_paths()}) | Top Feeds: {top_feed_domains}")
 
     write_github_step_summary(
         f"## Portal Build Summary\n"
         f"- **Batch RSS**: {start_idx + 1}-{actual_end_idx} / {total_clean_rss} ({progress_pct}%)\n"
         f"- **Artikel Baru**: {total_baru}\n"
         f"- **Duplikat/Eksis**: {total_duplikat}\n"
-        f"- **Total Artikel DB**: {total_db}\n"
+        f"- **Total Artikel DB**: {total_db} ({', '.join(get_all_db_paths())})\n"
         f"- **Kategori**: {stats.get('by_category', {})}\n"
     )
 
