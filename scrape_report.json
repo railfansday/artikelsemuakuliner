@@ -1,10 +1,10 @@
 {
-  "lastBuild": "2026-12-04T08:20:51.746341",
-  "totalNewArticles": 174,
-  "totalDuplicates": 1101,
-  "totalDatabaseArticles": 1549,
+  "lastBuild": "2026-12-04T21:11:18.263257",
+  "totalNewArticles": 108,
+  "totalDuplicates": 1118,
+  "totalDatabaseArticles": 1657,
   "databaseShards": {
-    "database_1.sqlite": "11.11 MB"
+    "database_1.sqlite": "11.9 MB"
   },
   "status": "Success"
 }
