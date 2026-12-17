@@ -1,8 +1,8 @@
 {
-  "generated_at": "2026-12-17T01:27:38.316112",
-  "total_articles": 3534,
+  "generated_at": "2026-12-17T05:39:22.735298",
+  "total_articles": 3544,
   "by_category": {
-    "General": 3440,
+    "General": 3450,
     "Business & Policy": 19,
     "Hardware & Chips": 18,
     "Gadgets": 45,
@@ -10,17 +10,17 @@
     "EV & Auto": 2
   },
   "top_sources": {
-    "Tastingtable": 410,
-    "Chowhound": 292,
+    "Tastingtable": 412,
+    "Chowhound": 295,
     "Mashed": 250,
+    "Thedailymeal": 164,
     "Delish": 164,
-    "Thedailymeal": 163,
     "Qsrmagazine": 153,
     "Thepioneerwoman": 148,
     "Immigrantstable": 114,
     "Foodrepublic": 110,
     "Bonappetit": 95,
-    "Vegnews": 88,
+    "Vegnews": 89,
     "Vinepair": 76,
     "Tasteofhome": 69,
     "Livelytable": 56,
