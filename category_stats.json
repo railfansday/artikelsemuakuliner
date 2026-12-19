@@ -1,8 +1,8 @@
 {
-  "generated_at": "2026-12-19T12:12:45.136377",
-  "total_articles": 3850,
+  "generated_at": "2026-12-19T17:25:34.384773",
+  "total_articles": 3890,
   "by_category": {
-    "General": 3752,
+    "General": 3792,
     "Gadgets": 46,
     "Business & Policy": 22,
     "Hardware & Chips": 18,
@@ -10,20 +10,20 @@
     "EV & Auto": 2
   },
   "top_sources": {
-    "Tastingtable": 475,
-    "Chowhound": 330,
-    "Mashed": 273,
-    "Delish": 176,
-    "Thedailymeal": 173,
+    "Tastingtable": 487,
+    "Chowhound": 336,
+    "Mashed": 278,
+    "Delish": 179,
+    "Thedailymeal": 178,
     "Thepioneerwoman": 169,
     "Qsrmagazine": 168,
-    "Immigrantstable": 128,
-    "Foodrepublic": 117,
+    "Immigrantstable": 129,
+    "Foodrepublic": 120,
     "Bonappetit": 105,
-    "Vegnews": 100,
+    "Vegnews": 101,
     "Tasteofhome": 82,
     "Vinepair": 82,
-    "Livelytable": 63,
+    "Livelytable": 64,
     "Epicurious": 56
   }
 }
